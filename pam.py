@@ -1,337 +1,420 @@
-"""MiniPAM - a small privileged access / password vault (MVP).
-
-Features: envelope encryption (AES-256-GCM), sealed/unsealed vault (scrypt passphrase),
-users + roles + TOTP MFA, time-boxed checkout with approval, hash-chained audit log.
-
-Usage:
-  python pam.py init                 # create vault + first admin (prints MFA secret)
-  python pam.py serve                # start server on 127.0.0.1:8000, then unseal in UI
+"""MiniPAM v2 - multi-tenant privileged access vault with SSO (OIDC/SAML) and subscription plans.
+  python pam.py init    # create vault (unseal passphrase)
+  python pam.py serve   # http://127.0.0.1:8000  (PAM_BASE_URL for production, PAM_PASSPHRASE to auto-unseal)
 """
-import os, sys, json, time, hmac, hashlib, secrets, sqlite3, getpass, threading
+import os, sys, re, json, time, hmac, hashlib, secrets, sqlite3, getpass, threading
+from urllib.parse import urlencode
+import httpx, pyotp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
-import pyotp
-from fastapi import FastAPI, HTTPException, Depends, Header
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Depends, Header, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 DB = os.environ.get("PAM_DB", "pam.db")
-SESSION_TTL = 3600
-MAX_FAILS, LOCK_SECS = 5, 300
-MK = None  # master key, held in memory only while unsealed
+BASE = os.environ.get("PAM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+HERE = os.path.dirname(os.path.abspath(__file__))
+SESSION_TTL, MAX_FAILS, LOCK_SECS = 3600, 5, 300
+PLANS = {  # price in INR/month
+    "free": dict(price=0, users=3, secrets=10, sso=[]),
+    "pro": dict(price=999, users=25, secrets=200, sso=["oidc"]),
+    "business": dict(price=2999, users=10**6, secrets=10**6, sso=["oidc", "saml"]),
+}
+MK = None
 LOCK = threading.Lock()
-FAILS = {}  # username -> (count, first_fail_time)
+FAILS, STATES = {}, {}
 
+# ---------- crypto ----------
+def kdf(pw, salt): return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(pw.encode())
+def enc(k, d, aad): n = os.urandom(12); return n + AESGCM(k).encrypt(n, d, aad)
+def dec(k, b, aad): return AESGCM(k).decrypt(b[:12], b[12:], aad)
+def hash_pw(pw): s = os.urandom(16); return s.hex() + ":" + kdf(pw, s).hex()
+def check_pw(pw, st):
+    if ":" not in st: return False
+    s, h = st.split(":"); return hmac.compare_digest(kdf(pw, bytes.fromhex(s)).hex(), h)
 
-# ---------- crypto helpers ----------
-def kdf(pw: str, salt: bytes) -> bytes:
-    return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(pw.encode())
-
-def enc(key: bytes, data: bytes, aad: bytes) -> bytes:
-    n = os.urandom(12)
-    return n + AESGCM(key).encrypt(n, data, aad)
-
-def dec(key: bytes, blob: bytes, aad: bytes) -> bytes:
-    return AESGCM(key).decrypt(blob[:12], blob[12:], aad)
-
-def hash_pw(pw: str) -> str:
-    s = os.urandom(16)
-    return s.hex() + ":" + kdf(pw, s).hex()
-
-def check_pw(pw: str, stored: str) -> bool:
-    s, h = stored.split(":")
-    return hmac.compare_digest(kdf(pw, bytes.fromhex(s)).hex(), h)
-
-
-# ---------- database ----------
+# ---------- db ----------
 def db():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    return c
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row; return c
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB);
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw TEXT,
-  role TEXT, totp TEXT, active INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS orgs(id INTEGER PRIMARY KEY, name TEXT, slug TEXT UNIQUE, plan TEXT DEFAULT 'free', sso BLOB, created REAL);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, org_id INT, email TEXT, name TEXT, pw TEXT, role TEXT, totp TEXT,
+  active INTEGER DEFAULT 1, via_sso INTEGER DEFAULT 0, UNIQUE(org_id,email));
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INT, expires REAL);
-CREATE TABLE IF NOT EXISTS secrets(id INTEGER PRIMARY KEY, name TEXT UNIQUE, target TEXT,
-  account TEXT, wrapped_dek BLOB, ciphertext BLOB, created REAL);
-CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, secret_id INT, user_id INT,
-  reason TEXT, minutes INT, status TEXT, approver_id INT, created REAL, expires REAL);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts REAL, actor TEXT, action TEXT,
-  detail TEXT, prev TEXT, hash TEXT);
+CREATE TABLE IF NOT EXISTS secrets(id INTEGER PRIMARY KEY, org_id INT, name TEXT, target TEXT, account TEXT,
+  wrapped_dek BLOB, ciphertext BLOB, created REAL, UNIQUE(org_id,name));
+CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, org_id INT, secret_id INT, user_id INT, reason TEXT,
+  minutes INT, status TEXT, approver_id INT, created REAL, expires REAL);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, org_id INT, ts REAL, actor TEXT, action TEXT, detail TEXT, prev TEXT, hash TEXT);
 """
 
-def audit(actor, action, detail=""):
+def audit(org_id, actor, action, detail=""):
     with LOCK, db() as c:
-        row = c.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
-        prev = row["hash"] if row else "0" * 64
-        ts = time.time()
+        r = c.execute("SELECT hash FROM audit WHERE org_id=? ORDER BY id DESC LIMIT 1", (org_id,)).fetchone()
+        prev, ts = (r["hash"] if r else "0" * 64), time.time()
         h = hashlib.sha256(f"{prev}|{ts}|{actor}|{action}|{detail}".encode()).hexdigest()
-        c.execute("INSERT INTO audit(ts,actor,action,detail,prev,hash) VALUES(?,?,?,?,?,?)",
-                  (ts, actor, action, detail, prev, h))
+        c.execute("INSERT INTO audit(org_id,ts,actor,action,detail,prev,hash) VALUES(?,?,?,?,?,?,?)",
+                  (org_id, ts, actor, action, detail, prev, h))
 
-
-# ---------- init ----------
 def init_vault():
-    if os.path.exists(DB):
-        sys.exit("Vault already exists.")
-    pw = os.environ.get("PAM_PASSPHRASE") or getpass.getpass("Vault unseal passphrase: ")
-    adm = os.environ.get("PAM_ADMIN_PASSWORD") or getpass.getpass("Admin password: ")
-    if len(pw) < 12 or len(adm) < 12:
-        sys.exit("Use at least 12 characters for both.")
+    if os.path.exists(DB): sys.exit("Vault already exists.")
+    pw = os.environ.get("PAM_PASSPHRASE") or getpass.getpass("Vault unseal passphrase (12+ chars): ")
+    if len(pw) < 12: sys.exit("Passphrase too short.")
     with db() as c:
         c.executescript(SCHEMA)
-        salt, mk = os.urandom(16), os.urandom(32)
+        salt = os.urandom(16)
         c.execute("INSERT INTO meta VALUES('salt',?)", (salt,))
-        c.execute("INSERT INTO meta VALUES('wrapped_mk',?)", (enc(kdf(pw, salt), mk, b"mk"),))
-        totp = pyotp.random_base32()
-        c.execute("INSERT INTO users(username,pw,role,totp) VALUES('admin',?,?,?)",
-                  (hash_pw(adm), "admin", totp))
-    audit("system", "vault_init")
-    print("Vault created. Admin user: admin")
-    print("MFA secret (add to Google Authenticator/Authy):", totp)
-    print("URI:", pyotp.TOTP(totp).provisioning_uri("admin", issuer_name="MiniPAM"))
+        c.execute("INSERT INTO meta VALUES('wrapped_mk',?)", (enc(kdf(pw, salt), os.urandom(32), b"mk"),))
+    print("Vault created. Now run: python pam.py serve  and open", BASE)
 
-
-# ---------- API ----------
-app = FastAPI(title="MiniPAM")
-
-def sealed_check():
-    if MK is None:
-        raise HTTPException(503, "Vault is sealed")
-
-def current_user(authorization: str = Header(None)):
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Not authenticated")
-    th = hashlib.sha256(authorization[7:].encode()).hexdigest()
-    with db() as c:
-        r = c.execute("""SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
-                         WHERE s.token_hash=? AND s.expires>? AND u.active=1""",
-                      (th, time.time())).fetchone()
-    if not r:
-        raise HTTPException(401, "Session expired")
-    return dict(r)
-
-def need(*roles):
-    def dep(u=Depends(current_user)):
-        if u["role"] not in roles:
-            raise HTTPException(403, "Insufficient role")
-        return u
-    return dep
-
-
-class Unseal(BaseModel): passphrase: str
-class Login(BaseModel): username: str; password: str; otp: str
-class NewUser(BaseModel): username: str; password: str; role: str
-class NewSecret(BaseModel): name: str; target: str; account: str; value: str
-class NewReq(BaseModel): secret_id: int; reason: str; minutes: int = 30
-
-
-@app.post("/api/unseal")
-def unseal(b: Unseal):
+def do_unseal(pw):
     global MK
     with db() as c:
         salt = c.execute("SELECT v FROM meta WHERE k='salt'").fetchone()["v"]
         w = c.execute("SELECT v FROM meta WHERE k='wrapped_mk'").fetchone()["v"]
-    try:
-        MK = dec(kdf(b.passphrase, salt), w, b"mk")
-    except Exception:
-        audit("anonymous", "unseal_failed")
-        raise HTTPException(403, "Wrong passphrase")
-    audit("operator", "unsealed")
-    return {"sealed": False}
+    MK = dec(kdf(pw, salt), w, b"mk")
 
-@app.post("/api/seal")
-def seal(u=Depends(need("admin"))):
-    global MK
-    MK = None
-    audit(u["username"], "sealed")
-    return {"sealed": True}
+# ---------- auth ----------
+app = FastAPI(title="MiniPAM")
 
-@app.get("/api/status")
-def status():
-    return {"sealed": MK is None}
+def sealed_check():
+    if MK is None: raise HTTPException(503, "Vault is sealed")
 
-@app.post("/api/login")
-def login(b: Login):
-    n, t0 = FAILS.get(b.username, (0, 0))
-    if n >= MAX_FAILS and time.time() - t0 < LOCK_SECS:
-        raise HTTPException(429, "Account temporarily locked")
-    with db() as c:
-        u = c.execute("SELECT * FROM users WHERE username=? AND active=1", (b.username,)).fetchone()
-    ok = bool(u) and check_pw(b.password, u["pw"]) and pyotp.TOTP(u["totp"]).verify(b.otp, valid_window=1)
-    if not ok:
-        FAILS[b.username] = (n + 1 if time.time() - t0 < LOCK_SECS else 1,
-                             t0 if n and time.time() - t0 < LOCK_SECS else time.time())
-        audit(b.username, "login_failed")
-        raise HTTPException(401, "Invalid credentials or MFA code")
-    FAILS.pop(b.username, None)
+def new_session(uid):
     tok = secrets.token_urlsafe(32)
     with db() as c:
-        c.execute("INSERT INTO sessions VALUES(?,?,?)",
-                  (hashlib.sha256(tok.encode()).hexdigest(), u["id"], time.time() + SESSION_TTL))
-    audit(b.username, "login")
-    return {"token": tok, "role": u["role"], "username": u["username"]}
+        c.execute("INSERT INTO sessions VALUES(?,?,?)", (hashlib.sha256(tok.encode()).hexdigest(), uid, time.time() + SESSION_TTL))
+    return tok
 
-@app.post("/api/users")
-def add_user(b: NewUser, u=Depends(need("admin"))):
-    if b.role not in ("admin", "approver", "user") or len(b.password) < 12:
-        raise HTTPException(400, "Bad role or password shorter than 12 chars")
+def current_user(authorization: str = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401, "Not authenticated")
+    th = hashlib.sha256(authorization[7:].encode()).hexdigest()
+    with db() as c:
+        r = c.execute("""SELECT u.*, o.plan, o.name org_name, o.slug FROM sessions s JOIN users u ON u.id=s.user_id
+                         JOIN orgs o ON o.id=u.org_id WHERE s.token_hash=? AND s.expires>? AND u.active=1""",
+                      (th, time.time())).fetchone()
+    if not r: raise HTTPException(401, "Session expired")
+    return dict(r)
+
+def need(*roles):
+    def dep(u=Depends(current_user)):
+        if u["role"] not in roles: raise HTTPException(403, "Your role cannot do this")
+        return u
+    return dep
+
+ADMINS = ("owner", "admin")
+def count(table, org_id, extra=""):
+    with db() as c: return c.execute(f"SELECT COUNT(*) n FROM {table} WHERE org_id=? {extra}", (org_id,)).fetchone()["n"]
+
+def check_limit(u, what):
+    lim = PLANS[u["plan"]][what]
+    if count(what, u["org_id"], "AND active=1" if what == "users" else "") >= lim:
+        raise HTTPException(402, f"{u['plan'].title()} plan allows {lim} {what}. Upgrade in Billing.")
+
+class Unseal(BaseModel): passphrase: str
+class Signup(BaseModel): org: str; name: str; email: str; password: str
+class Login(BaseModel): org: str; email: str; password: str; otp: str
+class NewUser(BaseModel): email: str; name: str; password: str; role: str
+class UserEdit(BaseModel): role: str | None = None; active: bool | None = None
+class NewSecret(BaseModel): name: str; target: str; account: str; value: str
+class NewReq(BaseModel): secret_id: int; reason: str; minutes: int = 30
+class SSOCfg(BaseModel):
+    type: str; domains: str
+    issuer: str = ""; client_id: str = ""; client_secret: str = ""
+    idp_entity: str = ""; idp_sso_url: str = ""; idp_cert: str = ""
+class PlanChange(BaseModel): plan: str
+
+@app.get("/api/status")
+def status(): return {"sealed": MK is None}
+
+@app.post("/api/unseal")
+def unseal(b: Unseal):
+    try: do_unseal(b.passphrase)
+    except Exception: raise HTTPException(403, "Wrong passphrase")
+    return {"sealed": False}
+
+@app.post("/api/signup")
+def signup(b: Signup):
+    if len(b.password) < 12: raise HTTPException(400, "Password needs 12+ characters")
+    slug = re.sub(r"[^a-z0-9]+", "-", b.org.lower()).strip("-")
+    if not slug: raise HTTPException(400, "Invalid company name")
     totp = pyotp.random_base32()
     try:
         with db() as c:
-            c.execute("INSERT INTO users(username,pw,role,totp) VALUES(?,?,?,?)",
-                      (b.username, hash_pw(b.password), b.role, totp))
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "User exists")
-    audit(u["username"], "user_created", f"{b.username}:{b.role}")
-    return {"mfa_secret": totp,
-            "uri": pyotp.TOTP(totp).provisioning_uri(b.username, issuer_name="MiniPAM")}
+            oid = c.execute("INSERT INTO orgs(name,slug,created) VALUES(?,?,?)", (b.org, slug, time.time())).lastrowid
+            c.execute("INSERT INTO users(org_id,email,name,pw,role,totp) VALUES(?,?,?,?,?,?)",
+                      (oid, b.email.lower(), b.name, hash_pw(b.password), "owner", totp))
+    except sqlite3.IntegrityError: raise HTTPException(409, "That company name is taken")
+    audit(oid, b.email, "org_created", b.org)
+    return {"slug": slug, "mfa_secret": totp, "uri": pyotp.TOTP(totp).provisioning_uri(b.email, issuer_name="MiniPAM")}
 
-@app.post("/api/secrets")
-def add_secret(b: NewSecret, u=Depends(need("admin"))):
-    sealed_check()
-    dek = os.urandom(32)  # per-secret data key (envelope encryption)
+@app.post("/api/login")
+def login(b: Login):
+    key = (b.org, b.email.lower()); n, t0 = FAILS.get(key, (0, 0))
+    if n >= MAX_FAILS and time.time() - t0 < LOCK_SECS: raise HTTPException(429, "Too many attempts. Try again in 5 minutes")
+    with db() as c:
+        u = c.execute("SELECT u.* FROM users u JOIN orgs o ON o.id=u.org_id WHERE o.slug=? AND u.email=? AND u.active=1 AND u.via_sso=0",
+                      (b.org, b.email.lower())).fetchone()
+    if not (u and check_pw(b.password, u["pw"]) and pyotp.TOTP(u["totp"]).verify(b.otp, valid_window=1)):
+        FAILS[key] = (n + 1 if time.time() - t0 < LOCK_SECS else 1, t0 if n and time.time() - t0 < LOCK_SECS else time.time())
+        if u: audit(u["org_id"], b.email, "login_failed")
+        raise HTTPException(401, "Wrong company, email, password or MFA code")
+    FAILS.pop(key, None); audit(u["org_id"], u["email"], "login")
+    return {"token": new_session(u["id"])}
+
+@app.get("/api/me")
+def me(u=Depends(current_user)):
+    return {k: u[k] for k in ("email", "name", "role", "plan", "org_name", "slug")} | {"features": PLANS[u["plan"]]["sso"]}
+
+# ---------- users ----------
+@app.get("/api/users")
+def list_users(u=Depends(need(*ADMINS))):
+    with db() as c:
+        return [dict(r) for r in c.execute("SELECT id,email,name,role,active,via_sso FROM users WHERE org_id=?", (u["org_id"],))]
+
+@app.post("/api/users")
+def add_user(b: NewUser, u=Depends(need(*ADMINS))):
+    if b.role not in ("admin", "approver", "user") or len(b.password) < 12: raise HTTPException(400, "Bad role or password shorter than 12")
+    check_limit(u, "users"); totp = pyotp.random_base32()
     try:
         with db() as c:
-            cur = c.execute("INSERT INTO secrets(name,target,account,wrapped_dek,ciphertext,created) "
-                            "VALUES(?,?,?,?,?,?)",
-                            (b.name, b.target, b.account, b"", b"", time.time()))
-            sid = cur.lastrowid
-            aad = str(sid).encode()
-            c.execute("UPDATE secrets SET wrapped_dek=?, ciphertext=? WHERE id=?",
-                      (enc(MK, dek, aad), enc(dek, b.value.encode(), aad), sid))
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "Name exists")
-    audit(u["username"], "secret_created", b.name)
+            c.execute("INSERT INTO users(org_id,email,name,pw,role,totp) VALUES(?,?,?,?,?,?)",
+                      (u["org_id"], b.email.lower(), b.name, hash_pw(b.password), b.role, totp))
+    except sqlite3.IntegrityError: raise HTTPException(409, "User already exists")
+    audit(u["org_id"], u["email"], "user_added", f"{b.email}:{b.role}")
+    return {"mfa_secret": totp, "uri": pyotp.TOTP(totp).provisioning_uri(b.email, issuer_name="MiniPAM")}
+
+@app.patch("/api/users/{uid}")
+def edit_user(uid: int, b: UserEdit, u=Depends(need(*ADMINS))):
+    with db() as c:
+        t = c.execute("SELECT * FROM users WHERE id=? AND org_id=?", (uid, u["org_id"])).fetchone()
+        if not t or t["role"] == "owner" or uid == u["id"]: raise HTTPException(403, "Cannot change this user")
+        if b.role in ("admin", "approver", "user"): c.execute("UPDATE users SET role=? WHERE id=?", (b.role, uid))
+        if b.active is not None:
+            if b.active: check_limit(u, "users")
+            c.execute("UPDATE users SET active=? WHERE id=?", (int(b.active), uid))
+            if not b.active: c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    audit(u["org_id"], u["email"], "user_changed", f"{t['email']} {b.model_dump(exclude_none=True)}")
+    return {"ok": True}
+
+# ---------- secrets ----------
+@app.post("/api/secrets")
+def add_secret(b: NewSecret, u=Depends(need(*ADMINS))):
+    sealed_check(); check_limit(u, "secrets"); dek = os.urandom(32)
+    try:
+        with db() as c:
+            sid = c.execute("INSERT INTO secrets(org_id,name,target,account,wrapped_dek,ciphertext,created) VALUES(?,?,?,?,?,?,?)",
+                            (u["org_id"], b.name, b.target, b.account, b"", b"", time.time())).lastrowid
+            aad = f"{u['org_id']}:{sid}".encode()
+            c.execute("UPDATE secrets SET wrapped_dek=?, ciphertext=? WHERE id=?", (enc(MK, dek, aad), enc(dek, b.value.encode(), aad), sid))
+    except sqlite3.IntegrityError: raise HTTPException(409, "A secret with that name exists")
+    audit(u["org_id"], u["email"], "secret_added", b.name)
     return {"id": sid}
 
-@app.get("/api/secrets")  # metadata only, never values
+@app.get("/api/secrets")
 def list_secrets(u=Depends(current_user)):
     with db() as c:
-        return [dict(r) for r in c.execute("SELECT id,name,target,account FROM secrets")]
+        return [dict(r) for r in c.execute("SELECT id,name,target,account,created FROM secrets WHERE org_id=?", (u["org_id"],))]
 
+@app.delete("/api/secrets/{sid}")
+def del_secret(sid: int, u=Depends(need(*ADMINS))):
+    with db() as c:
+        s = c.execute("SELECT name FROM secrets WHERE id=? AND org_id=?", (sid, u["org_id"])).fetchone()
+        if not s: raise HTTPException(404, "Not found")
+        c.execute("DELETE FROM secrets WHERE id=?", (sid,))
+    audit(u["org_id"], u["email"], "secret_deleted", s["name"]); return {"ok": True}
+
+# ---------- checkout workflow ----------
 @app.post("/api/requests")
 def request_access(b: NewReq, u=Depends(current_user)):
-    if not 1 <= b.minutes <= 240 or not b.reason.strip():
-        raise HTTPException(400, "Reason required; duration 1-240 minutes")
+    if not 1 <= b.minutes <= 240 or not b.reason.strip(): raise HTTPException(400, "Give a reason and 1-240 minutes")
     with db() as c:
-        s = c.execute("SELECT name FROM secrets WHERE id=?", (b.secret_id,)).fetchone()
-        if not s:
-            raise HTTPException(404, "No such secret")
-        cur = c.execute("INSERT INTO requests(secret_id,user_id,reason,minutes,status,created) "
-                        "VALUES(?,?,?,?,'pending',?)",
-                        (b.secret_id, u["id"], b.reason, b.minutes, time.time()))
-    audit(u["username"], "access_requested", f"{s['name']} for {b.minutes}m: {b.reason}")
-    return {"id": cur.lastrowid}
+        s = c.execute("SELECT name FROM secrets WHERE id=? AND org_id=?", (b.secret_id, u["org_id"])).fetchone()
+        if not s: raise HTTPException(404, "No such secret")
+        rid = c.execute("INSERT INTO requests(org_id,secret_id,user_id,reason,minutes,status,created) VALUES(?,?,?,?,?,'pending',?)",
+                        (u["org_id"], b.secret_id, u["id"], b.reason, b.minutes, time.time())).lastrowid
+    audit(u["org_id"], u["email"], "access_requested", f"{s['name']} {b.minutes}m: {b.reason}")
+    return {"id": rid}
 
 @app.get("/api/requests")
-def my_requests(scope: str = "mine", u=Depends(current_user)):
-    q = """SELECT r.id,r.status,r.reason,r.minutes,r.expires,s.name secret,us.username requester
-           FROM requests r JOIN secrets s ON s.id=r.secret_id JOIN users us ON us.id=r.user_id """
+def list_requests(scope: str = "mine", u=Depends(current_user)):
+    q = """SELECT r.id,r.status,r.reason,r.minutes,r.expires,r.created,s.name secret,us.email requester FROM requests r
+           JOIN secrets s ON s.id=r.secret_id JOIN users us ON us.id=r.user_id WHERE r.org_id=? """
     with db() as c:
-        if scope == "pending" and u["role"] in ("approver", "admin"):
-            rows = c.execute(q + "WHERE r.status='pending'").fetchall()
-        else:
-            rows = c.execute(q + "WHERE r.user_id=? ORDER BY r.id DESC", (u["id"],)).fetchall()
+        if scope == "pending" and u["role"] in ("owner", "admin", "approver"):
+            rows = c.execute(q + "AND r.status='pending' ORDER BY r.id DESC", (u["org_id"],)).fetchall()
+        else: rows = c.execute(q + "AND r.user_id=? ORDER BY r.id DESC LIMIT 50", (u["org_id"], u["id"])).fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/requests/{rid}/{decision}")
-def decide(rid: int, decision: str, u=Depends(need("approver", "admin"))):
-    if decision not in ("approve", "deny"):
-        raise HTTPException(400, "approve or deny")
+def decide(rid: int, decision: str, u=Depends(need("owner", "admin", "approver"))):
+    if decision not in ("approve", "deny"): raise HTTPException(400, "approve or deny")
     with db() as c:
-        r = c.execute("SELECT * FROM requests WHERE id=? AND status='pending'", (rid,)).fetchone()
-        if not r:
-            raise HTTPException(404, "No pending request")
-        if r["user_id"] == u["id"]:
-            raise HTTPException(403, "You cannot approve your own request")
+        r = c.execute("SELECT * FROM requests WHERE id=? AND org_id=? AND status='pending'", (rid, u["org_id"])).fetchone()
+        if not r: raise HTTPException(404, "No pending request")
+        if r["user_id"] == u["id"]: raise HTTPException(403, "You cannot approve your own request")
         st = "approved" if decision == "approve" else "denied"
-        exp = time.time() + r["minutes"] * 60 if st == "approved" else None
         c.execute("UPDATE requests SET status=?,approver_id=?,expires=? WHERE id=?",
-                  (st, u["id"], exp, rid))
-    audit(u["username"], f"request_{st}", f"request #{rid}")
-    return {"status": st}
+                  (st, u["id"], time.time() + r["minutes"] * 60 if st == "approved" else None, rid))
+    audit(u["org_id"], u["email"], f"request_{st}", f"#{rid}"); return {"status": st}
 
 @app.post("/api/reveal/{rid}")
 def reveal(rid: int, u=Depends(current_user)):
     sealed_check()
     with db() as c:
-        r = c.execute("SELECT * FROM requests WHERE id=? AND user_id=?", (rid, u["id"])).fetchone()
+        r = c.execute("SELECT * FROM requests WHERE id=? AND user_id=? AND org_id=?", (rid, u["id"], u["org_id"])).fetchone()
         if not r or r["status"] != "approved" or time.time() > (r["expires"] or 0):
-            if r and r["status"] == "approved":
-                c.execute("UPDATE requests SET status='expired' WHERE id=?", (rid,))
+            if r and r["status"] == "approved": c.execute("UPDATE requests SET status='expired' WHERE id=?", (rid,))
             raise HTTPException(403, "No valid approved checkout")
         s = c.execute("SELECT * FROM secrets WHERE id=?", (r["secret_id"],)).fetchone()
-    aad = str(s["id"]).encode()
-    value = dec(dec(MK, s["wrapped_dek"], aad), s["ciphertext"], aad).decode()
-    audit(u["username"], "secret_revealed", f"{s['name']} (request #{rid})")
-    return {"name": s["name"], "account": s["account"], "target": s["target"], "value": value,
-            "valid_until": r["expires"]}
+    aad = f"{u['org_id']}:{s['id']}".encode()
+    val = dec(dec(MK, s["wrapped_dek"], aad), s["ciphertext"], aad).decode()
+    audit(u["org_id"], u["email"], "secret_revealed", f"{s['name']} #{rid}")
+    return {"name": s["name"], "account": s["account"], "target": s["target"], "value": val, "valid_until": r["expires"]}
+
+# ---------- dashboard, audit, billing ----------
+@app.get("/api/dashboard")
+def dashboard(u=Depends(current_user)):
+    o, p, since = u["org_id"], PLANS[u["plan"]], time.time() - 7 * 86400
+    with db() as c:
+        ev = [dict(r) for r in c.execute("SELECT ts,actor,action,detail FROM audit WHERE org_id=? ORDER BY id DESC LIMIT 8", (o,))]
+        days = {}
+        for r in c.execute("SELECT ts FROM audit WHERE org_id=? AND ts>? AND action='secret_revealed'", (o, since)):
+            d = time.strftime("%a", time.localtime(r["ts"])); days[d] = days.get(d, 0) + 1
+        pend = c.execute("SELECT COUNT(*) n FROM requests WHERE org_id=? AND status='pending'", (o,)).fetchone()["n"]
+        fails = c.execute("SELECT COUNT(*) n FROM audit WHERE org_id=? AND ts>? AND action='login_failed'", (o, since)).fetchone()["n"]
+    labels = [time.strftime("%a", time.localtime(time.time() - i * 86400)) for i in range(6, -1, -1)]
+    return {"users": count("users", o, "AND active=1"), "secrets": count("secrets", o), "pending": pend, "failed_logins": fails,
+            "limits": {"users": p["users"], "secrets": p["secrets"]}, "plan": u["plan"],
+            "chart": [{"d": d, "n": days.get(d, 0)} for d in labels], "events": ev}
 
 @app.get("/api/audit")
-def get_audit(u=Depends(need("admin"))):
-    with db() as c:
-        rows = c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200").fetchall()
-    return [dict(r) for r in rows]
+def get_audit(u=Depends(need(*ADMINS))):
+    with db() as c: return [dict(r) for r in c.execute("SELECT ts,actor,action,detail FROM audit WHERE org_id=? ORDER BY id DESC LIMIT 200", (u["org_id"],))]
 
 @app.get("/api/audit/verify")
-def verify_audit(u=Depends(need("admin"))):
+def verify_audit(u=Depends(need(*ADMINS))):
     prev = "0" * 64
     with db() as c:
-        for r in c.execute("SELECT * FROM audit ORDER BY id"):
+        for r in c.execute("SELECT * FROM audit WHERE org_id=? ORDER BY id", (u["org_id"],)):
             h = hashlib.sha256(f"{prev}|{r['ts']}|{r['actor']}|{r['action']}|{r['detail']}".encode()).hexdigest()
-            if r["prev"] != prev or r["hash"] != h:
-                return {"intact": False, "broken_at": r["id"]}
+            if r["prev"] != prev or r["hash"] != h: return {"intact": False, "broken_at": r["id"]}
             prev = r["hash"]
     return {"intact": True}
 
+@app.get("/api/plans")
+def plans(): return PLANS
 
-# ---------- minimal UI ----------
-UI = """<!doctype html><html><head><meta charset=utf-8><title>MiniPAM</title>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<style>body{font:15px system-ui;max-width:900px;margin:2em auto;padding:0 1em;color:#222}
-input,select,button{padding:7px;margin:3px;font:inherit}button{cursor:pointer}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
-.card{border:1px solid #ccc;border-radius:8px;padding:1em;margin:1em 0}code{background:#eee;padding:2px 5px}
-#msg{color:#b00}</style></head><body><h2>MiniPAM</h2><div id=msg></div><div id=app></div>
-<script>
-let T=null,ROLE=null;const $=s=>document.querySelector(s);
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(p,m='GET',b){const r=await fetch('/api'+p,{method:m,headers:{'Content-Type':'application/json',...(T?{Authorization:'Bearer '+T}:{})},body:b?JSON.stringify(b):undefined});
-const j=await r.json().catch(()=>({}));if(!r.ok){$('#msg').textContent=j.detail||r.status;throw j}$('#msg').textContent='';return j}
-async function start(){const s=await api('/status');
-if(s.sealed){$('#app').innerHTML='<div class=card><h3>Vault is sealed</h3><input id=pp type=password placeholder="Unseal passphrase"><button onclick="unseal()">Unseal</button></div>'}
-else if(!T){$('#app').innerHTML='<div class=card><h3>Login</h3><input id=u placeholder=username><input id=p type=password placeholder=password><input id=o placeholder="MFA code"><button onclick="login()">Login</button></div>'}
-else main()}
-async function unseal(){await api('/unseal','POST',{passphrase:$('#pp').value});start()}
-async function login(){const j=await api('/login','POST',{username:$('#u').value,password:$('#p').value,otp:$('#o').value});T=j.token;ROLE=j.role;start()}
-async function main(){const sec=await api('/secrets'),mine=await api('/requests');let h='<p>Role: <b>'+esc(ROLE)+'</b></p>';
-h+='<div class=card><h3>Secrets</h3><table><tr><th>Name<th>Target<th>Account<th></tr>'+sec.map(s=>`<tr><td>${esc(s.name)}<td>${esc(s.target)}<td>${esc(s.account)}<td><button onclick="reqAcc(${s.id})">Request access</button>`).join('')+'</table></div>';
-h+='<div class=card><h3>My requests</h3><table><tr><th>#<th>Secret<th>Status<th>Reason<th></tr>'+mine.map(r=>`<tr><td>${r.id}<td>${esc(r.secret)}<td>${esc(r.status)}<td>${esc(r.reason)}<td>${r.status=='approved'?`<button onclick="rev(${r.id})">Reveal</button>`:''}`).join('')+'</table><pre id=out></pre></div>';
-if(ROLE!='user'){const pen=await api('/requests?scope=pending');h+='<div class=card><h3>Pending approvals</h3><table>'+pen.map(r=>`<tr><td>${r.id}<td>${esc(r.requester)}<td>${esc(r.secret)}<td>${r.minutes}m<td>${esc(r.reason)}<td><button onclick="dec(${r.id},'approve')">Approve</button><button onclick="dec(${r.id},'deny')">Deny</button>`).join('')+'</table></div>'}
-if(ROLE=='admin'){h+='<div class=card><h3>Admin</h3><b>Add secret</b><br><input id=n placeholder=name><input id=t placeholder="target host"><input id=a placeholder=account><input id=v type=password placeholder=password><button onclick="addS()">Save</button><br><b>Add user</b><br><input id=nu placeholder=username><input id=np type=password placeholder="password (12+)"><select id=nr><option>user<option>approver<option>admin</select><button onclick="addU()">Create</button><br><button onclick="aud()">View audit log</button><button onclick="ver()">Verify audit chain</button><button onclick="api(\\'/seal\\',\\'POST\\').then(()=>{T=null;start()})">Seal vault</button><pre id=adm></pre></div>'}
-$('#app').innerHTML=h}
-async function reqAcc(id){const reason=prompt('Reason for access?');if(!reason)return;await api('/requests','POST',{secret_id:id,reason,minutes:30});main()}
-async function dec(id,d){await api('/requests/'+id+'/'+d,'POST');main()}
-async function rev(id){const j=await api('/reveal/'+id,'POST');$('#out').textContent=j.account+'@'+j.target+' : '+j.value+'\\n(valid until '+new Date(j.valid_until*1000).toLocaleTimeString()+')'}
-async function addS(){await api('/secrets','POST',{name:$('#n').value,target:$('#t').value,account:$('#a').value,value:$('#v').value});main()}
-async function addU(){const j=await api('/users','POST',{username:$('#nu').value,password:$('#np').value,role:$('#nr').value});$('#adm').textContent='Give this MFA secret to the user: '+j.mfa_secret}
-async function aud(){const j=await api('/audit');$('#adm').textContent=j.map(r=>new Date(r.ts*1000).toISOString()+' '+r.actor+' '+r.action+' '+r.detail).join('\\n')}
-async function ver(){$('#adm').textContent=JSON.stringify(await api('/audit/verify'))}
-start()</script></body></html>"""
+@app.post("/api/billing/plan")
+def change_plan(b: PlanChange, u=Depends(need("owner"))):
+    # DEMO MODE: switches plan immediately. For real billing, create a Razorpay/Stripe checkout here and
+    # only change the plan inside their signed payment webhook.
+    if b.plan not in PLANS: raise HTTPException(400, "Unknown plan")
+    if count("users", u["org_id"], "AND active=1") > PLANS[b.plan]["users"] or count("secrets", u["org_id"]) > PLANS[b.plan]["secrets"]:
+        raise HTTPException(400, "You have more users or secrets than that plan allows")
+    with db() as c: c.execute("UPDATE orgs SET plan=? WHERE id=?", (b.plan, u["org_id"]))
+    audit(u["org_id"], u["email"], "plan_changed", b.plan); return {"plan": b.plan}
+
+# ---------- SSO ----------
+def get_sso(slug, kind):
+    sealed_check()
+    with db() as c: o = c.execute("SELECT * FROM orgs WHERE slug=?", (slug,)).fetchone()
+    if not o or not o["sso"]: raise HTTPException(404, "SSO is not set up for this company")
+    cfg = json.loads(dec(MK, o["sso"], f"sso:{o['id']}".encode()))
+    if cfg["type"] != kind or kind not in PLANS[o["plan"]]["sso"]: raise HTTPException(403, "SSO type not available on this plan")
+    return dict(o), cfg
+
+@app.put("/api/sso")
+def set_sso(b: SSOCfg, u=Depends(need(*ADMINS))):
+    sealed_check()
+    if b.type not in PLANS[u["plan"]]["sso"]: raise HTTPException(402, f"{b.type.upper()} SSO is not included in the {u['plan']} plan")
+    if not b.domains.strip(): raise HTTPException(400, "List the allowed email domains")
+    cfg = b.model_dump(); cfg["domains"] = [d.strip().lower() for d in b.domains.split(",") if d.strip()]
+    with db() as c: c.execute("UPDATE orgs SET sso=? WHERE id=?", (enc(MK, json.dumps(cfg).encode(), f"sso:{u['org_id']}".encode()), u["org_id"]))
+    audit(u["org_id"], u["email"], "sso_configured", b.type)
+    return {"login_url": f"{BASE}/sso/{b.type}/{u['slug']}/login", "redirect_uri": f"{BASE}/sso/oidc/callback",
+            "saml_acs": f"{BASE}/sso/saml/{u['slug']}/acs", "saml_metadata": f"{BASE}/sso/saml/{u['slug']}/metadata"}
+
+def sso_login_user(o, cfg, email):
+    email = email.lower()
+    if email.split("@")[-1] not in cfg["domains"]: raise HTTPException(403, "Your email domain is not allowed for this company")
+    with db() as c:
+        u = c.execute("SELECT * FROM users WHERE org_id=? AND email=?", (o["id"], email)).fetchone()
+    if not u:
+        if count("users", o["id"], "AND active=1") >= PLANS[o["plan"]]["users"]: raise HTTPException(402, "User limit reached for this plan")
+        with db() as c:
+            uid = c.execute("INSERT INTO users(org_id,email,name,pw,role,totp,via_sso) VALUES(?,?,?,?,?,?,1)",
+                            (o["id"], email, email.split("@")[0], "", "user", "")).lastrowid
+        audit(o["id"], email, "sso_user_created")
+    elif not u["active"]: raise HTTPException(403, "Account disabled")
+    else: uid = u["id"]
+    audit(o["id"], email, "sso_login")
+    return RedirectResponse(f"{BASE}/#sso={new_session(uid)}")
+
+@app.get("/sso/oidc/{slug}/login")
+def oidc_login(slug: str):
+    o, cfg = get_sso(slug, "oidc")
+    meta = httpx.get(cfg["issuer"].rstrip("/") + "/.well-known/openid-configuration", timeout=10).json()
+    st = secrets.token_urlsafe(16); STATES[st] = (slug, time.time())
+    q = urlencode(dict(client_id=cfg["client_id"], response_type="code", scope="openid email profile",
+                       redirect_uri=f"{BASE}/sso/oidc/callback", state=st))
+    return RedirectResponse(meta["authorization_endpoint"] + "?" + q)
+
+@app.get("/sso/oidc/callback")
+def oidc_callback(code: str, state: str):
+    slug, t = STATES.pop(state, (None, 0))
+    if not slug or time.time() - t > 600: raise HTTPException(400, "Login expired. Start again")
+    o, cfg = get_sso(slug, "oidc")
+    meta = httpx.get(cfg["issuer"].rstrip("/") + "/.well-known/openid-configuration", timeout=10).json()
+    tok = httpx.post(meta["token_endpoint"], timeout=10, data=dict(grant_type="authorization_code", code=code,
+                     redirect_uri=f"{BASE}/sso/oidc/callback", client_id=cfg["client_id"], client_secret=cfg["client_secret"]))
+    if tok.status_code != 200: raise HTTPException(401, "Identity provider rejected the login")
+    info = httpx.get(meta["userinfo_endpoint"], headers={"Authorization": "Bearer " + tok.json()["access_token"]}, timeout=10).json()
+    if not info.get("email") or info.get("email_verified") is False: raise HTTPException(401, "Verified email required")
+    return sso_login_user(o, cfg, info["email"])
+
+def saml_auth(slug, cfg, req, form=None):
+    try:
+        from onelogin.saml2.auth import OneLogin_Saml2_Auth
+    except ImportError: raise HTTPException(501, "SAML needs: pip install python3-saml")
+    st = {"strict": True, "sp": {"entityId": f"{BASE}/sso/saml/{slug}/metadata",
+          "assertionConsumerService": {"url": f"{BASE}/sso/saml/{slug}/acs", "binding": "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"},
+          "NameIDFormat": "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"},
+          "idp": {"entityId": cfg["idp_entity"], "x509cert": cfg["idp_cert"],
+                  "singleSignOnService": {"url": cfg["idp_sso_url"], "binding": "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"}}}
+    host = BASE.split("://")[1]
+    r = {"https": "on" if BASE.startswith("https") else "off", "http_host": host.split(":")[0],
+         "server_port": host.split(":")[1] if ":" in host else ("443" if BASE.startswith("https") else "80"),
+         "script_name": req.url.path, "get_data": {}, "post_data": form or {}}
+    return OneLogin_Saml2_Auth(r, st), st
+
+@app.get("/sso/saml/{slug}/login")
+def saml_login(slug: str, request: Request):
+    o, cfg = get_sso(slug, "saml"); auth, _ = saml_auth(slug, cfg, request)
+    return RedirectResponse(auth.login())
+
+@app.post("/sso/saml/{slug}/acs")
+async def saml_acs(slug: str, request: Request):
+    o, cfg = get_sso(slug, "saml"); form = dict(await request.form()); auth, _ = saml_auth(slug, cfg, request, form)
+    auth.process_response()
+    if auth.get_errors() or not auth.is_authenticated(): raise HTTPException(401, "SAML login failed")
+    return sso_login_user(o, cfg, auth.get_nameid())
+
+@app.get("/sso/saml/{slug}/metadata")
+def saml_meta(slug: str, request: Request):
+    o, cfg = get_sso(slug, "saml"); _, st = saml_auth(slug, cfg, request)
+    from onelogin.saml2.settings import OneLogin_Saml2_Settings
+    return Response(OneLogin_Saml2_Settings(st, sp_validation_only=True).get_sp_metadata(), media_type="text/xml")
 
 @app.get("/", response_class=HTMLResponse)
-def ui():
-    return UI
-
+def ui(): return open(os.path.join(HERE, "ui.html"), encoding="utf-8").read()
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "init":
-        init_vault()
+    if len(sys.argv) > 1 and sys.argv[1] == "init": init_vault()
     elif len(sys.argv) > 1 and sys.argv[1] == "serve":
         import uvicorn
+        if os.environ.get("PAM_PASSPHRASE"): do_unseal(os.environ["PAM_PASSPHRASE"])
         uvicorn.run(app, host="127.0.0.1", port=8000)
-    else:
-        print(__doc__)
+    else: print(__doc__)

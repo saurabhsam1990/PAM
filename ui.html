@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>MiniPAM</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{--bg:#eceff3;--panel:#fff;--ink:#16202a;--mute:#66727f;--line:#dde2e8;--pine:#10302b;--pine2:#1b4a42;--brass:#c58a1b;--ok:#1f8a5b;--bad:#b3342c;--r:10px}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1417;--panel:#161e23;--ink:#e6ecef;--mute:#8d9aa4;--line:#26323a;--pine:#0a1f1c;--pine2:#14403a}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 "IBM Plex Sans",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px}.sub{color:var(--mute);margin:0 0 20px}
+button,input,select,textarea{font:inherit;color:inherit}
+input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:var(--panel);margin:4px 0 10px}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--brass);outline-offset:1px}
+button{padding:8px 14px;border-radius:7px;border:1px solid var(--line);background:var(--panel);cursor:pointer}
+button.pri{background:var(--pine);color:#fff;border-color:var(--pine)}button.brass{background:var(--brass);border-color:var(--brass);color:#1d1400;font-weight:500}
+button.bad{color:var(--bad)}button.sm{padding:4px 10px;font-size:13px}
+.shell{display:grid;grid-template-columns:230px 1fr;min-height:100vh}
+nav{background:var(--pine);color:#cfe0dc;padding:20px 14px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh}
+nav .brand{font-weight:600;font-size:17px;color:#fff;padding:0 10px 4px;display:flex;align-items:center;gap:8px}
+nav .org{padding:0 10px 18px;font-size:12px;color:#8fb0aa}
+nav a{padding:8px 10px;border-radius:7px;cursor:pointer;color:inherit;text-decoration:none}
+nav a.on,nav a:hover{background:var(--pine2);color:#fff}nav .sp{flex:1}
+main{padding:28px 32px;max-width:1100px;width:100%}
+.grid{display:grid;gap:14px}.g4{grid-template-columns:repeat(4,1fr)}.g2{grid-template-columns:3fr 2fr}.g3{grid-template-columns:repeat(3,1fr)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:18px}
+.stat b{display:block;font-size:30px;font-weight:600;line-height:1.1}.stat span{color:var(--mute)}
+.bar{height:6px;background:var(--line);border-radius:3px;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%;background:var(--brass)}
+table{border-collapse:collapse;width:100%}th{text-align:left;color:var(--mute);font-weight:500;font-size:13px}
+td,th{padding:9px 8px;border-bottom:1px solid var(--line)}tr:last-child td{border:0}
+.tag{padding:2px 8px;border-radius:99px;font-size:12px;background:var(--line)}.tag.ok{background:#d6efe3;color:#12583a}.tag.no{background:#f5d9d6;color:#7d231d}.tag.wait{background:#f6e7c4;color:#6b4a07}
+.mono{font-family:"IBM Plex Mono",monospace;font-size:13px}.ev{padding:7px 0;border-bottom:1px solid var(--line)}.ev:last-child{border:0}.ev small{color:var(--mute)}
+.auth{max-width:420px;margin:8vh auto;padding:0 16px}.auth .card{padding:26px}
+.tabs{display:flex;gap:6px;margin-bottom:16px}.tabs button{flex:1}.tabs button.on{background:var(--pine);color:#fff}
+.plan.cur{border:2px solid var(--brass)}.plan .price{font-size:26px;font-weight:600}.plan ul{padding-left:18px;color:var(--mute)}
+#toast{position:fixed;bottom:20px;right:20px;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;display:none;max-width:360px}
+dialog{border:0;border-radius:12px;padding:22px;width:min(440px,92vw);background:var(--panel);color:var(--ink)}dialog::backdrop{background:#0008}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between}.secretbox{background:var(--pine);color:#e8f3f0;padding:12px;border-radius:8px;word-break:break-all}
+@media(max-width:820px){.shell{grid-template-columns:1fr}nav{position:static;height:auto;flex-direction:row;flex-wrap:wrap}nav .sp,nav .org{display:none}.g4,.g2,.g3{grid-template-columns:1fr 1fr}main{padding:18px}}
+</style></head><body>
+<div id="root"></div><div id="toast" role="status"></div><dialog id="dlg"></dialog>
+<script>
+let T=sessionStorage.getItem('t'),ME=null,PAGE='dashboard';
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const when=t=>new Date(t*1000).toLocaleString([], {dateStyle:'medium',timeStyle:'short'});
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(t.h);t.h=setTimeout(()=>t.style.display='none',4000)}
+async function api(p,m='GET',b){const r=await fetch('/api'+p,{method:m,headers:{'Content-Type':'application/json',...(T?{Authorization:'Bearer '+T}:{})},body:b?JSON.stringify(b):undefined});
+ const j=await r.json().catch(()=>({}));if(!r.ok){if(r.status==401&&T){T=null;sessionStorage.removeItem('t');boot()}toast(j.detail||'Something went wrong');throw j}return j}
+function ask(title,html,okLabel,fn){const d=$('#dlg');d.innerHTML=`<h2>${title}</h2>${html}<div class="row" style="margin-top:8px"><button onclick="dlg.close()">Cancel</button><button class="pri" id="ok">${okLabel}</button></div>`;
+ d.showModal();$('#ok').onclick=async()=>{try{await fn();d.close()}catch(e){}}}
+const v=id=>document.getElementById(id).value;
+if(location.hash.startsWith('#sso=')){T=location.hash.slice(5);sessionStorage.setItem('t',T);history.replaceState(null,'','/')}
+
+async function boot(){
+ const s=await fetch('/api/status').then(r=>r.json());
+ if(s.sealed)return $('#root').innerHTML=`<div class="auth"><div class="card"><h1>Vault is sealed</h1><p class="sub">Enter the unseal passphrase set during <span class="mono">pam.py init</span>.</p>
+  <input id="pp" type="password" placeholder="Unseal passphrase"><button class="pri" onclick="unseal()">Unseal vault</button></div></div>`;
+ if(!T)return authView('in');
+ try{ME=await api('/me')}catch(e){return}
+ shell()}
+async function unseal(){await api('/unseal','POST',{passphrase:v('pp')});boot()}
+function authView(tab){
+ $('#root').innerHTML=`<div class="auth"><div class="card"><h1>MiniPAM</h1><p class="sub">Privileged access for your team.</p>
+ <div class="tabs"><button class="${tab=='in'?'on':''}" onclick="authView('in')">Sign in</button><button class="${tab=='up'?'on':''}" onclick="authView('up')">Create company</button></div>
+ ${tab=='in'?`<label>Company ID</label><input id="o" placeholder="acme-corp"><label>Work email</label><input id="e" type="email"><label>Password</label><input id="p" type="password">
+  <label>Authenticator code</label><input id="c" inputmode="numeric" maxlength="6"><button class="pri" style="width:100%" onclick="signin()">Sign in</button>
+  <button style="width:100%;margin-top:8px" onclick="ssoGo()">Sign in with SSO</button>`:
+ `<label>Company name</label><input id="o"><label>Your name</label><input id="n"><label>Work email</label><input id="e" type="email"><label>Password (12+ characters)</label><input id="p" type="password">
+  <button class="pri" style="width:100%" onclick="signup()">Create company</button>`}</div></div>`}
+async function signin(){const j=await api('/login','POST',{org:v('o').trim().toLowerCase(),email:v('e'),password:v('p'),otp:v('c')});T=j.token;sessionStorage.setItem('t',T);boot()}
+function ssoGo(){const o=v('o').trim().toLowerCase();if(!o)return toast('Enter your Company ID first');
+ fetch(`/sso/oidc/${o}/login`,{redirect:'manual'}).then(r=>{location.href=(r.type=='opaqueredirect'||r.status==0||r.ok)?`/sso/oidc/${o}/login`:`/sso/saml/${o}/login`})}
+async function signup(){const j=await api('/signup','POST',{org:v('o'),name:v('n'),email:v('e'),password:v('p')});
+ ask('Set up your authenticator',`<p>Your Company ID is <b class="mono">${esc(j.slug)}</b>. Add this key to Google Authenticator or Authy, then sign in:</p><div class="secretbox mono">${esc(j.mfa_secret)}</div>`,'Go to sign in',async()=>authView('in'))}
+
+const NAV=[['dashboard','Dashboard'],['secrets','Secrets'],['requests','Access requests'],['users','Team','a'],['sso','Single sign-on','a'],['billing','Plans & billing','a'],['audit','Audit log','a']];
+function shell(){const adm=['owner','admin'].includes(ME.role);
+ $('#root').innerHTML=`<div class="shell"><nav><div class="brand">&#9919; MiniPAM</div><div class="org">${esc(ME.org_name)} &middot; ${esc(ME.plan)}</div>
+ ${NAV.filter(n=>!n[2]||adm).map(n=>`<a class="${PAGE==n[0]?'on':''}" onclick="go('${n[0]}')">${n[1]}</a>`).join('')}<div class="sp"></div>
+ <div class="org">${esc(ME.email)}<br>${esc(ME.role)}</div><a onclick="logout()">Sign out</a></nav><main id="main"></main></div>`;render()}
+function go(p){PAGE=p;shell()}
+function logout(){T=null;sessionStorage.removeItem('t');boot()}
+async function render(){const m=$('#main');try{m.innerHTML=await PAGES[PAGE]()}catch(e){m.innerHTML='<p class="sub">Could not load this page.</p>'}}
+const usage=(n,max)=>max>100000?`${n} used`:`${n} of ${max}<div class="bar"><i style="width:${Math.min(100,n/max*100)}%"></i></div>`;
+const tag=s=>`<span class="tag ${s=='approved'?'ok':s=='denied'||s=='expired'?'no':s=='pending'?'wait':''}">${esc(s)}</span>`;
+
+const PAGES={
+async dashboard(){const d=await api('/dashboard'),mx=Math.max(1,...d.chart.map(c=>c.n));
+ const bars=d.chart.map((c,i)=>{const h=c.n/mx*90;return `<rect x="${i*52+8}" y="${100-h}" width="34" height="${h}" rx="4" fill="#c58a1b"/><text x="${i*52+25}" y="116" text-anchor="middle" font-size="11" fill="#66727f">${c.d}</text><text x="${i*52+25}" y="${94-h}" text-anchor="middle" font-size="11" fill="currentColor">${c.n||''}</text>`}).join('');
+ return `<h1>Overview</h1><p class="sub">What is happening in ${esc(ME.org_name)} this week.</p>
+ <div class="grid g4"><div class="card stat"><b>${d.users}</b><span>Active users</span>${d.limits.users<1e5?`<div class="bar"><i style="width:${d.users/d.limits.users*100}%"></i></div>`:''}</div>
+ <div class="card stat"><b>${d.secrets}</b><span>Stored secrets</span>${d.limits.secrets<1e5?`<div class="bar"><i style="width:${d.secrets/d.limits.secrets*100}%"></i></div>`:''}</div>
+ <div class="card stat"><b>${d.pending}</b><span>Waiting for approval</span></div><div class="card stat"><b style="color:${d.failed_logins?'var(--bad)':'var(--ok)'}">${d.failed_logins}</b><span>Failed logins (7 days)</span></div></div>
+ <div class="grid g2" style="margin-top:14px"><div class="card"><h2>Passwords revealed per day</h2><svg viewBox="0 0 364 124" width="100%" style="color:var(--ink)">${bars}</svg></div>
+ <div class="card"><h2>Recent activity</h2>${d.events.map(e=>`<div class="ev"><b>${esc(e.action.replace(/_/g,' '))}</b> <small>${esc(e.actor)}</small><br><small>${esc(e.detail)} &middot; ${when(e.ts)}</small></div>`).join('')||'<p class="sub">No activity yet.</p>'}</div></div>`},
+
+async secrets(){const s=await api('/secrets'),adm=['owner','admin'].includes(ME.role);
+ return `<div class="row"><div><h1>Secrets</h1><p class="sub">Passwords and keys stay encrypted. Request access to see one.</p></div>${adm?'<button class="brass" onclick="addSecret()">Add secret</button>':''}</div>
+ <div class="card"><table><tr><th>Name<th>Target<th>Account<th>Added<th></tr>${s.map(x=>`<tr><td><b>${esc(x.name)}</b><td class="mono">${esc(x.target)}<td class="mono">${esc(x.account)}<td>${when(x.created)}
+ <td style="text-align:right"><button class="sm" onclick="reqAccess(${x.id})">Request access</button> ${adm?`<button class="sm bad" onclick="delSecret(${x.id})">Delete</button>`:''}`).join('')||'<tr><td colspan=5>No secrets yet. Add your first one.</td></tr>'}</table></div>`},
+
+async requests(){const mine=await api('/requests'),canA=['owner','admin','approver'].includes(ME.role),pend=canA?await api('/requests?scope=pending'):[];
+ return `<h1>Access requests</h1><p class="sub">Access lasts only for the approved time.</p>
+ ${canA?`<div class="card" style="margin-bottom:14px"><h2>Waiting for your decision</h2><table>${pend.map(r=>`<tr><td><b>${esc(r.requester)}</b> wants <b>${esc(r.secret)}</b> for ${r.minutes} min<br><small>${esc(r.reason)}</small><td style="text-align:right"><button class="sm pri" onclick="decide(${r.id},'approve')">Approve</button> <button class="sm bad" onclick="decide(${r.id},'deny')">Deny</button>`).join('')||'<tr><td>Nothing waiting.</td></tr>'}</table></div>`:''}
+ <div class="card"><h2>My requests</h2><table><tr><th>Secret<th>Reason<th>Status<th></tr>${mine.map(r=>`<tr><td>${esc(r.secret)}<td>${esc(r.reason)}<td>${tag(r.status)}<td style="text-align:right">${r.status=='approved'?`<button class="sm brass" onclick="reveal(${r.id})">Reveal password</button>`:''}`).join('')||'<tr><td colspan=4>You have not requested anything yet.</td></tr>'}</table></div>`},
+
+async users(){const u=await api('/users'),d=await api('/dashboard');
+ return `<div class="row"><div><h1>Team</h1><p class="sub">${usage(d.users,d.limits.users)}</p></div><button class="brass" onclick="addUser()">Add user</button></div>
+ <div class="card"><table><tr><th>Person<th>Role<th>Sign-in<th>Status<th></tr>${u.map(x=>`<tr><td><b>${esc(x.name)}</b><br><small>${esc(x.email)}</small><td>${x.role=='owner'?'owner':`<select style="width:auto;margin:0" onchange="editUser(${x.id},{role:this.value})">${['user','approver','admin'].map(r=>`<option ${r==x.role?'selected':''}>${r}</option>`).join('')}</select>`}
+ <td>${x.via_sso?'SSO':'Password + MFA'}<td>${tag(x.active?'approved':'denied').replace(/>approved</,'>active<').replace(/>denied</,'>disabled<')}<td style="text-align:right">${x.role!='owner'&&x.email!=ME.email?`<button class="sm" onclick="editUser(${x.id},{active:${!x.active}})">${x.active?'Disable':'Enable'}</button>`:''}`).join('')}</table></div>`},
+
+async sso(){return `<h1>Single sign-on</h1><p class="sub">Let your team sign in with your identity provider (Google Workspace, Azure AD, Okta, Keycloak).</p>
+ <div class="grid g2"><div class="card"><h2>Configure</h2><label>Protocol</label><select id="st" onchange="ssoType()"><option value="oidc">OpenID Connect / OAuth 2.0 (Pro and Business)</option><option value="saml">SAML 2.0 (Business)</option></select>
+ <label>Allowed email domains (comma separated)</label><input id="sd" placeholder="acme.com">
+ <div id="oidc"><label>Issuer URL</label><input id="si" placeholder="https://accounts.google.com"><label>Client ID</label><input id="sc"><label>Client secret</label><input id="ss" type="password"></div>
+ <div id="saml" style="display:none"><label>IdP entity ID</label><input id="se"><label>IdP SSO URL</label><input id="su"><label>IdP certificate (PEM, no header lines)</label><textarea id="sx" rows="3"></textarea></div>
+ <button class="pri" onclick="saveSSO()">Save SSO settings</button></div><div class="card"><h2>Your setup values</h2><div id="ssoinfo" class="sub">Save the settings to see the URLs to enter in your identity provider. New SSO users get the "user" role and can be changed under Team.</div></div></div>`},
+
+async billing(){const p=await api('/plans'),d=await api('/dashboard');
+ return `<h1>Plans & billing</h1><p class="sub">You are on the <b>${esc(d.plan)}</b> plan.</p><div class="grid g3">${Object.entries(p).map(([k,x])=>`<div class="card plan ${k==d.plan?'cur':''}"><h2 style="text-transform:capitalize">${k}</h2>
+ <div class="price">${x.price?'&#8377;'+x.price.toLocaleString('en-IN'):'Free'}<small style="font-size:13px;font-weight:400;color:var(--mute)">${x.price?' /month':''}</small></div>
+ <ul><li>${x.users>1e5?'Unlimited':x.users} users</li><li>${x.secrets>1e5?'Unlimited':x.secrets} secrets</li><li>${x.sso.length?x.sso.map(s=>s.toUpperCase()).join(' + ')+' SSO':'No SSO'}</li><li>Audit log with tamper check</li></ul>
+ ${k==d.plan?'<button disabled>Current plan</button>':ME.role=='owner'?`<button class="brass" onclick="setPlan('${k}')">Switch to ${k}</button>`:'<small>Only the owner can change plans</small>'}</div>`).join('')}</div>
+ <p class="sub" style="margin-top:14px">Demo mode: plan changes apply instantly. Connect Razorpay or Stripe before charging real customers.</p>`},
+
+async audit(){const a=await api('/audit');
+ return `<div class="row"><div><h1>Audit log</h1><p class="sub">Every login, request and reveal. Entries are chained so edits are detectable.</p></div><button onclick="verify()">Verify integrity</button></div>
+ <div class="card"><table><tr><th>Time<th>Who<th>What<th>Detail</tr>${a.map(e=>`<tr><td>${when(e.ts)}<td>${esc(e.actor)}<td>${esc(e.action.replace(/_/g,' '))}<td>${esc(e.detail)}`).join('')}</table></div>`}
+};
+
+function addSecret(){ask('Add secret','<label>Name</label><input id="a1" placeholder="prod-database"><label>Target host</label><input id="a2" placeholder="10.0.0.5"><label>Account</label><input id="a3" placeholder="root"><label>Password or key</label><textarea id="a4" rows="3"></textarea>','Save secret',async()=>{await api('/secrets','POST',{name:v('a1'),target:v('a2'),account:v('a3'),value:v('a4')});toast('Secret saved');render()})}
+function delSecret(id){ask('Delete secret?','<p>This cannot be undone.</p>','Delete',async()=>{await api('/secrets/'+id,'DELETE');render()})}
+function reqAccess(id){ask('Request access','<label>Why do you need it?</label><input id="r1"><label>Minutes (1-240)</label><input id="r2" type="number" value="30">','Send request',async()=>{await api('/requests','POST',{secret_id:id,reason:v('r1'),minutes:+v('r2')});toast('Request sent');go('requests')})}
+async function decide(id,d){await api(`/requests/${id}/${d}`,'POST');toast(d=='approve'?'Approved':'Denied');render()}
+async function reveal(id){const j=await api('/reveal/'+id,'POST');ask('Password',`<p><b>${esc(j.account)}</b> @ <span class="mono">${esc(j.target)}</span></p><div class="secretbox mono">${esc(j.value)}</div><p class="sub">Valid until ${when(j.valid_until)}. This view was logged.</p>`,'Done',async()=>{})}
+function addUser(){ask('Add user','<label>Name</label><input id="u1"><label>Email</label><input id="u2" type="email"><label>Temporary password (12+)</label><input id="u3" type="password"><label>Role</label><select id="u4"><option>user</option><option>approver</option><option>admin</option></select>','Create user',async()=>{const j=await api('/users','POST',{name:v('u1'),email:v('u2'),password:v('u3'),role:v('u4')});setTimeout(()=>ask('Share the MFA key',`<p>Give this authenticator key to the new user:</p><div class="secretbox mono">${esc(j.mfa_secret)}</div>`,'Done',async()=>render()),200)})}
+async function editUser(id,b){await api('/users/'+id,'PATCH',b);render()}
+function ssoType(){const t=v('st');$('#oidc').style.display=t=='oidc'?'':'none';$('#saml').style.display=t=='saml'?'':'none'}
+async function saveSSO(){const j=await api('/sso','PUT',{type:v('st'),domains:v('sd'),issuer:v('si'),client_id:v('sc'),client_secret:v('ss'),idp_entity:v('se'),idp_sso_url:v('su'),idp_cert:v('sx')});
+ $('#ssoinfo').innerHTML=`<p>Sign-in URL<br><span class="mono">${esc(j.login_url)}</span></p>${v('st')=='oidc'?`<p>Redirect URI to register<br><span class="mono">${esc(j.redirect_uri)}</span></p>`:`<p>ACS URL<br><span class="mono">${esc(j.saml_acs)}</span></p><p>SP metadata<br><span class="mono">${esc(j.saml_metadata)}</span></p>`}`;toast('SSO saved')}
+async function setPlan(p){await api('/billing/plan','POST',{plan:p});ME=await api('/me');toast('Plan changed to '+p);shell()}
+async function verify(){const j=await api('/audit/verify');toast(j.intact?'Audit log is intact':'Tampering detected at entry '+j.broken_at)}
+boot();
+</script></body></html>
